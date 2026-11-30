@@ -788,7 +788,7 @@
     });
   }
 
-  /** Snyggare standardnamn, t.ex. "TimeEdit-FFO26D-20261101" → "Schema FFO26D". */
+  /** Snyggare standardnamn, t.ex. "TimeEdit-ABC12-20260101" → "Schema ABC12". */
   function prettyCalName(n) {
     const name = String(n || '').trim();
     const te = /^TimeEdit[-_ ]+(.+?)(?:[-_ ]+\d{8})?$/i.exec(name);

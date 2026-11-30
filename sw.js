@@ -1,11 +1,12 @@
 /* Service worker: gör Plugg installerbar och användbar offline.
    Höj VERSION när filerna ändras så att nya versioner laddas. */
-const VERSION = 'plugg-v1';
+const VERSION = 'plugg-v2';
 const ASSETS = [
   './',
   './index.html',
   './css/style.css',
   './js/data.js',
+  './js/ical.js',
   './js/app.js',
   './manifest.webmanifest',
   './icons/icon.svg',

@@ -14,7 +14,8 @@
   const $$ = (s, el = document) => Array.from(el.querySelectorAll(s));
   const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
   const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ESC_MAP[c]);
-  const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+  let uidCounter = 0;
+  const uid = () => Date.now().toString(36) + (uidCounter++ % 1679616).toString(36).padStart(4, '0') + Math.random().toString(36).slice(2, 6);
   const clamp = (n, a, b) => Math.min(b, Math.max(a, n));
   const num = (v, d = 0) => { const n = typeof v === 'number' ? v : parseFloat(String(v).replace(',', '.')); return Number.isFinite(n) ? n : d; };
   const debounce = (fn, ms) => { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; };
@@ -123,7 +124,10 @@
         sound: true,
         pomo: { work: 25, short: 5, long: 15, longEvery: 4 },
         lastExport: null,
+        calProxy: '',
       },
+      calendars: [],
+      events: [],
       courses: [],
       tasks: [],
       schedule: [],
@@ -144,7 +148,7 @@
     out.settings = { ...d.settings, ...(s.settings || {}) };
     out.settings.pomo = { ...d.settings.pomo, ...((s.settings || {}).pomo || {}) };
     out.timer = { ...d.timer, ...(s.timer || {}) };
-    for (const k of ['courses', 'tasks', 'schedule', 'sessions', 'notes', 'cards', 'budget', 'links']) {
+    for (const k of ['courses', 'tasks', 'schedule', 'sessions', 'notes', 'cards', 'budget', 'links', 'calendars', 'events']) {
       if (!Array.isArray(out[k])) out[k] = [];
     }
     if (typeof out.quickNote !== 'string') out.quickNote = '';
@@ -354,7 +358,7 @@
 
   function editTask(task, preset = {}) {
     const isNew = !task;
-    const v = task || { title: '', courseId: preset.courseId || '', type: 'Uppgift', due: preset.due || '', time: '', priority: 'med', status: 'todo', notes: '' };
+    const v = task || { title: preset.title || '', courseId: preset.courseId || '', type: 'Uppgift', due: preset.due || '', time: preset.time || '', priority: 'med', status: 'todo', notes: preset.notes || '' };
     formModal({
       title: isNew ? 'Ny uppgift' : 'Redigera uppgift',
       values: v,
@@ -524,6 +528,322 @@
         commit((s) => { if (isNew) s.links.push({ id: uid(), ...o }); else Object.assign(s.links.find((x) => x.id === link.id) || {}, o); });
       },
       onDelete: isNew ? null : () => withUndo('Länk borttagen', (s) => { s.links = s.links.filter((x) => x.id !== link.id); }),
+    });
+  }
+
+  /* ------------------------------------------------------------------ importerade kalendrar (.ics) */
+  const CAL_REFRESH_MS = 6 * 3600000;
+  const PUBLIC_TEST_ICS = 'https://calendar.google.com/calendar/ical/sv.swedish%23holiday%40group.v.calendar.google.com/public/basic.ics';
+  const calById = (id) => state.calendars.find((c) => c.id === id);
+  const hmD = (d) => `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  const linkify = (escaped) => escaped.replace(/(https?:\/\/[^\s<]+)/g, '<a href="$1" target="_blank" rel="noopener noreferrer">$1</a>');
+
+  function visibleEvents() {
+    const vis = new Set(state.calendars.filter((c) => !c.hidden).map((c) => c.id));
+    return state.events.filter((e) => vis.has(e.cal));
+  }
+  function eventsOn(iso, list) { return (list || visibleEvents()).filter((e) => e.sd <= iso && e.ed >= iso); }
+
+  /** Schemapass + importerade händelser för en dag, sorterade på tid. */
+  function agendaFor(iso, list) {
+    const items = [];
+    slotsFor(iso).forEach((s) => items.push({
+      t: s.start, time: `${s.start}–${s.end}`, title: s.title,
+      sub: [s.room, courseName(s.courseId)].filter(Boolean).join(' · '),
+      color: courseColor(s.courseId), act: `data-act="edit-slot" data-id="${s.id}"`,
+    }));
+    eventsOn(iso, list).forEach((e) => {
+      const cal = calById(e.cal) || {};
+      const startsBefore = e.sd < iso, endsAfter = e.ed > iso;
+      items.push({
+        t: e.allDay ? '' : startsBefore ? '00:00' : e.st,
+        time: e.allDay ? 'Heldag' : (!startsBefore && !endsAfter && e.st === e.et) ? e.st : `${startsBefore ? '…' : e.st}–${endsAfter ? '…' : e.et}`,
+        title: e.title, sub: [e.loc, cal.name].filter(Boolean).join(' · '),
+        color: cal.color || 'var(--accent)', act: `data-act="show-event" data-id="${e.id}"`,
+      });
+    });
+    return items.sort((a, b) => a.t.localeCompare(b.t));
+  }
+
+  function icsToRecords(parsed, calId) {
+    return parsed.events.map((e) => {
+      const sd = toISO(e.start);
+      let ed, st = '', et = '';
+      if (e.allDay) ed = toISO(new Date(e.end.getTime() - 1)); // DTEND är exklusivt för heldagar
+      else {
+        st = hmD(e.start); et = hmD(e.end); ed = toISO(e.end);
+        if (et === '00:00' && ed > sd) ed = toISO(new Date(e.end.getTime() - 1)); // slutar vid midnatt
+      }
+      if (ed < sd) ed = sd;
+      return { id: uid(), cal: calId, title: e.title.slice(0, 200), loc: (e.location || '').slice(0, 200), desc: (e.description || '').slice(0, 400), allDay: e.allDay, sd, st, ed, et };
+    });
+  }
+  function parseCalendarText(text) {
+    // ett år bakåt och två år framåt räcker för en utbildning och håller nere lagringen
+    const from = parseISO(addDays(today(), -400)), to = parseISO(addDays(today(), 730));
+    try { return window.PluggICS.parse(text, { from, to, max: 4000 }); }
+    catch (e) { throw Object.assign(new Error(e.message), { kind: 'parse' }); }
+  }
+
+  function calError(e) {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return { short: 'Ingen internetanslutning', long: 'Du verkar vara offline. Försök igen när du har internet.' };
+    switch (e && e.kind) {
+      case 'cors': return { cors: true, short: 'Servern tillåter inte direkthämtning', long: 'Kalenderservern tillåter inte att webbläsare hämtar kalendern direkt. Det är vanligt, till exempel hos Google och Outlook. Lösning: ställ in en egen gratis kalenderproxy under Inställningar (tar ca 5 minuter, görs en gång). Du kan också ladda ner .ics-filen och importera den under ”Från fil”.' };
+      case 'http': return { short: `Servern svarade med felkod ${e.status}`, long: `Kalenderservern svarade med felkod ${e.status}. Kontrollera att länken är rätt och att kalendern är delad/publicerad.` };
+      case 'notics': return { short: 'Ingen kalender på adressen', long: 'Adressen gav inget kalenderinnehåll. Kontrollera att du kopierat iCal/ICS-länken och inte länken till själva webbsidan.' };
+      case 'proxy': return { cors: true, short: 'Kalenderproxyn svarar inte', long: 'Kunde inte nå din kalenderproxy. Kontrollera adressen under Inställningar → Kalenderimport.' };
+      case 'proxy-origin': return { short: 'Proxyn nekade den här sidan', long: `Kalenderproxyn tillåter inte anrop från ${location.origin}. Lägg till adressen i ALLOWED_ORIGINS i proxyskriptet.` };
+      case 'proxy-upstream': return { short: 'Kalenderservern svarade med fel', long: 'Proxyn nådde inte kalendern – kalenderservern svarade med ett fel. Kontrollera att länken är rätt och att kalendern är delad/publicerad.' };
+      case 'parse': return { short: 'Kunde inte läsa kalendern', long: e.message };
+      default: return { short: 'Okänt fel', long: String((e && e.message) || e) };
+    }
+  }
+
+  function proxyUrl(proxy, target) {
+    return proxy.includes('{url}') ? proxy.replace('{url}', encodeURIComponent(target)) : proxy + (proxy.includes('?') ? '&' : '?') + 'url=' + encodeURIComponent(target);
+  }
+  async function fetchText(url) {
+    let r;
+    try { r = await fetch(url, { cache: 'no-store', credentials: 'omit' }); }
+    catch (e) { throw Object.assign(new Error('Nätverksfel'), { kind: 'cors' }); }
+    if (!r.ok) throw Object.assign(new Error('HTTP ' + r.status), { kind: 'http', status: r.status });
+    return r.text();
+  }
+  /** Hämtar en .ics: först direkt, sedan via användarens egen proxy om en sådan finns. */
+  async function fetchICS(input) {
+    let u = String(input || '').trim().replace(/^webcals?:\/\//i, 'https://');
+    if (!/^https?:\/\//i.test(u)) u = 'https://' + u;
+    if (location.protocol === 'https:' && /^http:\/\//i.test(u)) u = u.replace(/^http:/i, 'https:'); // blandat innehåll blockeras annars
+    try { new URL(u); } catch (e) { throw Object.assign(new Error('Ogiltig adress'), { kind: 'notics' }); }
+    let directErr;
+    try {
+      const t = await fetchText(u);
+      if (/BEGIN:VCALENDAR/i.test(t.slice(0, 5000))) return { text: t, url: u };
+      directErr = Object.assign(new Error('Ingen kalender'), { kind: 'notics' });
+    } catch (e) { directErr = e; }
+    const proxy = (state.settings.calProxy || '').trim();
+    if (proxy && directErr.kind !== 'notics') {
+      try {
+        const t = await fetchText(proxyUrl(proxy, u));
+        if (/BEGIN:VCALENDAR/i.test(t.slice(0, 5000))) return { text: t, url: u };
+        throw Object.assign(new Error('Ingen kalender'), { kind: 'notics' });
+      } catch (e) {
+        if (e.kind === 'cors') e.kind = 'proxy';
+        else if (e.kind === 'http') e.kind = e.status === 422 ? 'notics' : e.status === 403 ? 'proxy-origin' : 'proxy-upstream';
+        throw e;
+      }
+    }
+    throw directErr;
+  }
+
+  function softRender() {
+    const a = document.activeElement; const view = $('#view');
+    const typingInView = a && view && view.contains(a) && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName);
+    if ((currentView === 'kalender' || currentView === 'oversikt') && !typingInView) renderView();
+    updateNav();
+  }
+  /** Sparar en (ny eller ersatt) kalender. Återställer om lagringen blir full. */
+  function storeCalendar({ target, name, color, url, parsed }) {
+    const snap = JSON.stringify(state);
+    const id = target ? target.id : uid();
+    const recs = icsToRecords(parsed, id);
+    state.events = state.events.filter((e) => e.cal !== id).concat(recs);
+    const meta = { name, color, url: url || '', updated: Date.now(), count: recs.length, error: '', errorAt: 0 };
+    if (target && calById(id)) Object.assign(calById(id), meta);
+    else state.calendars.push({ id, hidden: false, ...meta });
+    save();
+    if (!storageOK) {
+      state = mergeDefaults(JSON.parse(snap)); save();
+      toast('Kalendern får inte plats i webbläsarens lagring. Prova en kortare period eller färre kalendrar.');
+      return false;
+    }
+    softRender();
+    return true;
+  }
+  async function refreshCalendar(cal, silent) {
+    if (!cal || !cal.url) return false;
+    try {
+      const { text } = await fetchICS(cal.url);
+      const parsed = parseCalendarText(text);
+      const live = calById(cal.id); if (!live) return false;
+      const ok = storeCalendar({ target: live, name: live.name, color: live.color, url: live.url, parsed });
+      if (ok && !silent) toast(`”${live.name}” uppdaterad – ${parsed.events.length} händelser`);
+      return ok;
+    } catch (e) {
+      const live = calById(cal.id);
+      if (live) { live.error = calError(e).short; live.errorAt = Date.now(); save(); }
+      if (!silent) toast(`Kunde inte uppdatera ”${cal.name}”: ${calError(e).short}`);
+      softRender();
+      return false;
+    }
+  }
+  let calRefreshing = false;
+  async function autoRefreshCalendars() {
+    if (calRefreshing || navigator.onLine === false) return;
+    calRefreshing = true;
+    try {
+      const now = Date.now();
+      const due = state.calendars.filter((c) => c.url && now - (c.updated || 0) > CAL_REFRESH_MS && !(c.errorAt && now - c.errorAt < CAL_REFRESH_MS));
+      for (const c of due) await refreshCalendar(c, true);
+    } finally { calRefreshing = false; }
+  }
+
+  function importCalendarModal(target) {
+    let mode = target ? (target.url ? 'url' : 'file') : 'url';
+    let parsed = null, fetchedUrl = '';
+    const m = openModal({
+      title: target ? `Uppdatera ”${target.name}”` : 'Importera kalender', wide: true,
+      body: `
+        <div class="seg" style="margin-bottom:14px"><button type="button" data-m="url">${icon('link')} Från webbadress</button><button type="button" data-m="file">${icon('upload')} Från fil</button></div>
+        <div data-pane="url">
+          <label class="field" for="imp-url"><span>Kalenderns iCal-adress (.ics)</span>
+            <div class="row" style="flex-wrap:nowrap"><input class="input" id="imp-url" type="url" placeholder="https://… eller webcal://…" value="${esc((target && target.url) || '')}" autocomplete="off"><button type="button" class="btn" id="imp-fetch">Hämta</button></div>
+            <span class="hint">Hittas t.ex. i TimeEdit (Prenumerera), Google Kalender (Inställningar → Hemlig adress i iCal-format) eller Outlook (Publicera kalender → ICS). Kalendrar från en adress uppdateras automatiskt var 6:e timme.</span></label>
+        </div>
+        <div data-pane="file" hidden>
+          <label class="dropzone" id="imp-drop">${icon('upload')}<b>Välj eller släpp en .ics-fil här</b><span class="muted small">Exportera schemat som iCalendar (.ics) från ditt schemasystem</span><input type="file" id="imp-file" accept=".ics,.ical,.icalendar,text/calendar" hidden></label>
+        </div>
+        <div class="imp-status" id="imp-status" hidden></div>
+        <div class="form-grid" style="margin-top:14px">
+          ${fieldHTML({ name: 'calname', label: 'Namn på kalendern', placeholder: 't.ex. Skolschema' }, target ? target.name : '')}
+          ${fieldHTML({ name: 'calcolor', label: 'Färg', type: 'color' }, target ? target.color : COLORS[(state.calendars.length + 1) % COLORS.length])}
+        </div>`,
+      foot: `<button class="btn" data-x="cancel">Avbryt</button><button class="btn primary" data-x="ok" disabled>${target ? 'Uppdatera' : 'Importera'}</button>`,
+    });
+    const el = m.el, okBtn = $('[data-x="ok"]', el), status = $('#imp-status', el), nameIn = $('input[name="calname"]', el);
+    const setMode = (md) => {
+      mode = md;
+      $$('[data-m]', el).forEach((b) => b.classList.toggle('on', b.dataset.m === md));
+      $$('[data-pane]', el).forEach((p) => { p.hidden = p.dataset.pane !== md; });
+    };
+    setMode(mode);
+    $('.seg', el).addEventListener('click', (e) => { const b = e.target.closest('[data-m]'); if (b) setMode(b.dataset.m); });
+    const show = (cls, html) => { status.hidden = false; status.className = 'imp-status ' + cls; status.innerHTML = html; };
+    const accept = (text, srcName, url) => {
+      try { parsed = parseCalendarText(text); } catch (e) { parsed = null; okBtn.disabled = true; show('err', esc(calError(e).long)); return; }
+      fetchedUrl = url || '';
+      const n = parsed.events.length;
+      if (!nameIn.value.trim()) nameIn.value = parsed.name || srcName || 'Importerad kalender';
+      const upcoming = parsed.events.filter((e) => e.end >= new Date()).slice(0, 3);
+      if (n) {
+        const a = parsed.events[0].start, z = parsed.events[n - 1].start;
+        show('ok', `<b>✓ ${n} händelser hittades</b> <span class="muted">(${esc(fmtShort(toISO(a)))} ${a.getFullYear()} – ${esc(fmtShort(toISO(z)))} ${z.getFullYear()})</span>
+          ${parsed.truncated ? '<br><span class="small">Mycket stor kalender – de första 4 000 händelserna tas med.</span>' : ''}
+          ${upcoming.length ? `<ul style="margin:8px 0 0;padding-left:18px">${upcoming.map((e) => `<li>${esc(fmt(toISO(e.start), { weekday: 'short', day: 'numeric', month: 'short' }))}${e.allDay ? '' : ' ' + hmD(e.start)} – ${esc(e.title)}</li>`).join('')}</ul>` : ''}`);
+      } else {
+        show(fetchedUrl ? 'ok' : 'err', fetchedUrl ? 'Kalendern är tom just nu (inom det senaste året och kommande två år). Den kan importeras ändå och uppdateras automatiskt.' : 'Filen innehåller inga händelser inom det senaste året eller de kommande två åren.');
+      }
+      okBtn.disabled = !n && !fetchedUrl;
+    };
+    const doFetch = async () => {
+      const inp = $('#imp-url', el); const url = inp.value.trim();
+      if (!url) { inp.focus(); return; }
+      const btn = $('#imp-fetch', el); btn.disabled = true; okBtn.disabled = true; parsed = null;
+      show('', 'Hämtar kalendern …');
+      try { const r = await fetchICS(url); accept(r.text, '', r.url); }
+      catch (e) {
+        const ce = calError(e);
+        show('err', esc(ce.long) + (ce.cors ? `<div class="row" style="margin-top:10px"><button type="button" class="btn sm" data-goto-proxy>Ställ in kalenderproxy</button><button type="button" class="btn sm" data-goto-file>Importera fil i stället</button></div>` : ''));
+      } finally { btn.disabled = false; }
+    };
+    $('#imp-fetch', el).addEventListener('click', doFetch);
+    $('#imp-url', el).addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); doFetch(); } });
+    status.addEventListener('click', (e) => {
+      if (e.target.closest('[data-goto-file]')) setMode('file');
+      if (e.target.closest('[data-goto-proxy]')) {
+        m.close(); go('installningar');
+        setTimeout(() => { const p = $('#cal-proxy'); if (p) { p.scrollIntoView({ block: 'center' }); p.focus(); } }, 60);
+      }
+    });
+    const readFile = (f) => {
+      if (!f) return;
+      if (f.size > 15e6) { show('err', 'Filen är för stor (max 15 MB).'); return; }
+      const r = new FileReader();
+      r.onload = () => accept(String(r.result), f.name.replace(/\.[^.]+$/, ''), '');
+      r.onerror = () => show('err', 'Kunde inte läsa filen.');
+      r.readAsText(f);
+    };
+    $('#imp-file', el).addEventListener('change', (e) => readFile(e.target.files[0]));
+    const drop = $('#imp-drop', el);
+    ['dragenter', 'dragover'].forEach((t) => drop.addEventListener(t, (e) => { e.preventDefault(); drop.classList.add('over'); }));
+    ['dragleave', 'drop'].forEach((t) => drop.addEventListener(t, (e) => { e.preventDefault(); drop.classList.remove('over'); }));
+    drop.addEventListener('drop', (e) => readFile(e.dataTransfer && e.dataTransfer.files[0]));
+    const cbox = $('[data-color-field]', el);
+    cbox.addEventListener('click', (e) => {
+      const b = e.target.closest('.swatch'); if (!b) return;
+      e.preventDefault();
+      $$('.swatch', cbox).forEach((s) => s.classList.toggle('on', s === b));
+      $('input[name="calcolor"]', el).value = b.dataset.c;
+    });
+    okBtn.addEventListener('click', () => {
+      if (!parsed) return;
+      const name = nameIn.value.trim() || 'Importerad kalender';
+      const color = $('input[name="calcolor"]', el).value;
+      const live = target ? calById(target.id) : null;
+      if (storeCalendar({ target: live, name, color, url: mode === 'url' ? fetchedUrl : '', parsed })) {
+        m.close();
+        toast(`${parsed.events.length} händelser ${live ? 'uppdaterade i' : 'importerade till'} ”${name}”`);
+      }
+    });
+  }
+
+  function editCalendar(cal) {
+    if (!cal) return;
+    formModal({
+      title: 'Redigera kalender', values: cal,
+      fields: [
+        { name: 'name', label: 'Namn', required: true, full: true },
+        ...(cal.url ? [{ name: 'url', label: 'iCal-adress', type: 'url', full: true, hint: 'Ändras adressen hämtas kalendern om nästa gång du uppdaterar.' }] : []),
+        { name: 'color', label: 'Färg', type: 'color', full: true },
+      ],
+      onSubmit: (o) => {
+        const urlChanged = cal.url && o.url && o.url !== cal.url;
+        commit((s) => { const c = s.calendars.find((x) => x.id === cal.id); if (c) Object.assign(c, o); });
+        if (urlChanged) refreshCalendar(calById(cal.id), false);
+      },
+      onDelete: () => withUndo('Kalender borttagen', (s) => {
+        s.calendars = s.calendars.filter((x) => x.id !== cal.id);
+        s.events = s.events.filter((x) => x.cal !== cal.id);
+      }),
+    });
+  }
+
+  function showEvent(ev) {
+    if (!ev) return;
+    const cal = calById(ev.cal) || {};
+    const when = ev.allDay
+      ? (ev.sd === ev.ed ? `${fmtLong(ev.sd)} · heldag` : `${fmtLong(ev.sd)} – ${fmtLong(ev.ed)}`)
+      : (ev.sd === ev.ed ? `${fmtLong(ev.sd)} · ${ev.st === ev.et ? ev.st : ev.st + '–' + ev.et}` : `${fmtLong(ev.sd)} ${ev.st} – ${fmtLong(ev.ed)} ${ev.et}`);
+    const m = openModal({
+      title: ev.title,
+      body: `<div class="stack">
+        <div class="row">${icon('clock', 'inline')}<span>${esc(when.charAt(0).toUpperCase() + when.slice(1))}</span></div>
+        ${ev.loc ? `<div class="row">${icon('building', 'inline')}<span>${linkify(esc(ev.loc))}</span></div>` : ''}
+        <div class="row"><span class="dot" style="background:${esc(cal.color || 'var(--accent)')}"></span><span class="muted">${esc(cal.name || 'Kalender')}</span></div>
+        ${ev.desc ? `<p style="white-space:pre-wrap;overflow-wrap:anywhere;color:var(--text-2);background:var(--bg-sunken);padding:12px;border-radius:10px">${linkify(esc(ev.desc))}</p>` : ''}
+      </div>`,
+      foot: `<button class="btn" data-x="mk-task">${icon('plus')} Skapa uppgift av detta</button><button class="btn primary" data-x="cancel">Stäng</button>`,
+    });
+    $('[data-x="mk-task"]', m.el).addEventListener('click', () => {
+      m.close();
+      editTask(null, { title: ev.title, due: ev.sd, time: ev.allDay ? '' : ev.st, notes: [ev.loc, ev.desc].filter(Boolean).join('\n') });
+    });
+  }
+
+  function dayModal(iso) {
+    const items = agendaFor(iso);
+    const tasks = state.tasks.filter((t) => t.due === iso);
+    const m = openModal({
+      title: fmtLong(iso).charAt(0).toUpperCase() + fmtLong(iso).slice(1),
+      body: `${items.length ? `<div class="list">${items.map((x) => `<div class="list-item clickable" ${x.act}><span class="dot" style="background:${esc(x.color)}"></span><div class="grow"><div class="t">${esc(x.title)}</div><div class="s">${esc(x.time)}${x.sub ? ' · ' + esc(x.sub) : ''}</div></div></div>`).join('')}</div>` : ''}
+        ${tasks.length ? `<h3 style="margin:14px 0 4px">Deadlines</h3><div class="list">${tasks.map((t) => `<div class="list-item clickable ${t.status === 'done' ? 'done' : ''}" data-act="edit-task" data-id="${t.id}"><span class="dot" style="background:${esc(courseColor(t.courseId))}"></span><div class="grow"><div class="t">${esc(t.title)}</div><div class="s">${esc(t.type || 'Uppgift')}${t.time ? ' · ' + esc(t.time) : ''}${t.courseId ? ' · ' + esc(courseName(t.courseId)) : ''}</div></div></div>`).join('')}</div>` : ''}
+        ${!items.length && !tasks.length ? '<div class="empty">Inget inplanerat den här dagen.</div>' : ''}`,
+      foot: `<button class="btn" data-x="cancel">Stäng</button><button class="btn primary" data-x="new-task">${icon('plus')} Ny uppgift denna dag</button>`,
+    });
+    m.el.addEventListener('click', (e) => {
+      const a = e.target.closest('[data-act]');
+      if (a && GLOBAL_ACTIONS[a.dataset.act]) { m.close(); GLOBAL_ACTIONS[a.dataset.act](a, e); }
+      if (e.target.closest('[data-x="new-task"]')) { m.close(); editTask(null, { due: iso }); }
     });
   }
 
@@ -812,6 +1132,8 @@
     },
     'edit-course': (el) => editCourse(course(el.dataset.id)),
     'edit-slot': (el) => editSlot(state.schedule.find((s) => s.id === el.dataset.id)),
+    'show-event': (el) => showEvent(state.events.find((x) => x.id === el.dataset.id)),
+    'import-cal': () => importCalendarModal(null),
     'timer-toggle': () => (state.timer.running ? timerPause() : timerStart()),
     'log-session': () => logSessionModal(),
   };
@@ -846,7 +1168,7 @@
     const overdue = open.filter((x) => x.due && x.due < t);
     const upcoming = open.filter((x) => x.due).sort((a, b) => (a.due + (a.time || '')).localeCompare(b.due + (b.time || ''))).slice(0, 7);
     const doneThisWeek = state.tasks.filter((x) => x.status === 'done' && x.doneAt && x.doneAt >= wkStart).length;
-    const slots = slotsFor(t);
+    const slots = agendaFor(t);
     const active = state.courses.filter((c) => c.status === 'active');
     const gl = D.glossary; const word = gl[(diffDays('2024-01-01', t) % gl.length + gl.length) % gl.length];
     const quote = D.quotes[(diffDays('2024-01-01', t) % D.quotes.length + D.quotes.length) % D.quotes.length];
@@ -900,8 +1222,8 @@
 
         <section class="card c-5">
           <div class="card-head"><h2>Dagens schema</h2><button class="link" data-act="go" data-to="kalender">Schema →</button></div>
-          ${slots.length ? `<div class="list">${slots.map((sl) => `<div class="list-item clickable" data-act="edit-slot" data-id="${sl.id}"><span class="dot" style="background:${courseColor(sl.courseId)}"></span><div class="grow"><div class="t">${esc(sl.title)}</div><div class="s">${esc(sl.start)}–${esc(sl.end)}${sl.room ? ' · ' + esc(sl.room) : ''}${sl.courseId ? ' · ' + esc(courseName(sl.courseId)) : ''}</div></div></div>`).join('')}</div>`
-            : `<div class="empty">${icon('calendar')}Inget schemalagt idag.<br><button class="btn sm" style="margin-top:10px" data-act="go" data-to="kalender">Lägg upp ditt schema</button></div>`}
+          ${slots.length ? `<div class="list">${slots.map((x) => `<div class="list-item clickable" ${x.act}><span class="dot" style="background:${esc(x.color)}"></span><div class="grow"><div class="t">${esc(x.title)}</div><div class="s">${esc(x.time)}${x.sub ? ' · ' + esc(x.sub) : ''}</div></div></div>`).join('')}</div>`
+            : `<div class="empty">${icon('calendar')}Inget schemalagt idag.<br><div class="row" style="justify-content:center;margin-top:10px"><button class="btn sm" data-act="import-cal">${icon('download')} Importera schema</button><button class="btn sm" data-act="go" data-to="kalender">Lägg till pass</button></div></div>`}
         </section>
 
         <section class="card c-7">
@@ -1099,6 +1421,7 @@
 
   /* ---------------------------------------------------------------- Kalender */
   let calMonth = today().slice(0, 7);
+  let weekOffset = 0;
   function viewCalendar() {
     const t = today();
     const [y, m] = calMonth.split('-').map(Number);
@@ -1109,51 +1432,88 @@
     const s = state.settings;
     const events = {};
     const push = (d, ev) => { (events[d] = events[d] || []).push(ev); };
-    state.tasks.forEach((tk) => { if (tk.due) push(tk.due, { label: tk.title, color: tk.courseId ? courseColor(tk.courseId) : 'var(--accent)', done: tk.status === 'done', act: `data-act="edit-task" data-id="${tk.id}"` }); });
+    state.tasks.forEach((tk) => { if (tk.due) push(tk.due, { t: tk.time || '', label: (tk.time ? tk.time + ' ' : '') + tk.title, color: tk.courseId ? courseColor(tk.courseId) : 'var(--accent)', done: tk.status === 'done', act: `data-act="edit-task" data-id="${tk.id}"` }); });
     state.courses.forEach((c) => {
-      if (c.start) push(c.start, { label: '▶ ' + c.name + ' startar', color: c.color });
-      if (c.end) push(c.end, { label: '■ ' + c.name + ' slutar', color: c.color });
+      if (c.start) push(c.start, { t: '', label: '▶ ' + c.name + ' startar', color: c.color });
+      if (c.end) push(c.end, { t: '', label: '■ ' + c.name + ' slutar', color: c.color });
     });
-    push(s.start, { label: '🎓 Utbildningen startar', color: 'var(--accent)' });
-    push(s.end, { label: '🎓 Utbildningen slutar', color: 'var(--accent)' });
+    push(s.start, { t: '', label: '🎓 Utbildningen startar', color: 'var(--accent)' });
+    push(s.end, { t: '', label: '🎓 Utbildningen slutar', color: 'var(--accent)' });
+    const vis = visibleEvents();
+    for (const e of vis) {
+      if (e.ed < gridStart || e.sd > gridEnd) continue;
+      const cal = calById(e.cal);
+      let d = e.sd < gridStart ? gridStart : e.sd; let guard = 0;
+      while (d <= e.ed && d <= gridEnd && guard++ < 62) {
+        const timed = !e.allDay && d === e.sd;
+        push(d, { t: e.allDay ? '' : d === e.sd ? e.st : '00:00', label: (timed ? e.st + ' ' : '') + e.title, color: cal ? cal.color : 'var(--accent)', act: `data-act="show-event" data-id="${e.id}"` });
+        d = addDays(d, 1);
+      }
+    }
 
     let cells = '';
     for (let d = gridStart; d <= gridEnd; d = addDays(d, 1)) {
-      const evs = events[d] || [];
+      const evs = (events[d] || []).sort((a, b) => a.t.localeCompare(b.t));
       const isMon = weekday(d) === 0;
       cells += `<div class="cal-day ${d.slice(0, 7) !== calMonth ? 'other' : ''} ${d === t ? 'today' : ''}" data-act="cal-day" data-d="${d}">
         <div class="n"><b>${parseISO(d).getDate()}</b>${isMon ? `<span class="wk">v.${isoWeek(d)}</span>` : ''}</div>
         ${evs.slice(0, 3).map((ev) => `<div class="cal-ev ${ev.done ? 'done' : ''}" style="--c:${esc(ev.color)}" title="${esc(ev.label)}" ${ev.act || ''}>${esc(ev.label)}</div>`).join('')}
-        ${evs.length > 3 ? `<div class="muted" style="font-size:.7rem">+${evs.length - 3} till</div>` : ''}
+        ${evs.length > 3 ? `<div class="cal-more">+${evs.length - 3} till</div>` : ''}
       </div>`;
     }
 
-    const ws = weekStart(t);
+    const ws = addDays(weekStart(t), 7 * weekOffset);
     viewActions = {
       'cal-prev': () => { calMonth = addMonths(first, -1).slice(0, 7); renderView(); },
       'cal-next': () => { calMonth = addMonths(first, 1).slice(0, 7); renderView(); },
       'cal-today': () => { calMonth = t.slice(0, 7); renderView(); },
-      'cal-day': (el, e) => { if (e.target.closest('.cal-ev[data-act]')) return; editTask(null, { due: el.dataset.d }); },
+      'cal-day': (el) => dayModal(el.dataset.d),
       'new-slot': (el) => editSlot(null, { day: el.dataset.day != null ? Number(el.dataset.day) : undefined }),
+      'wk-prev': () => { weekOffset--; renderView(); },
+      'wk-next': () => { weekOffset++; renderView(); },
+      'wk-today': () => { weekOffset = 0; renderView(); },
+      'cal-toggle': (el) => commit((st) => { const c = st.calendars.find((x) => x.id === el.dataset.id); if (c) c.hidden = !c.hidden; }),
+      'cal-refresh': async (el) => {
+        el.disabled = true; el.classList.add('spin');
+        await refreshCalendar(calById(el.dataset.id), false);
+        renderView();
+      },
+      'cal-edit': (el) => editCalendar(calById(el.dataset.id)),
+      'cal-replace': (el) => importCalendarModal(calById(el.dataset.id)),
     };
     const monthName = new Intl.DateTimeFormat('sv-SE', { month: 'long', year: 'numeric' }).format(new Date(y, m - 1, 1));
-    return `<div class="page-head"><div><h1>Kalender & schema</h1><p>Deadlines, kursstarter och ditt veckoschema. Klicka på en dag för att lägga till en uppgift.</p></div></div>
+    const when = (ts) => (ts ? new Date(ts).toLocaleString('sv-SE', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : '–');
+    const calList = state.calendars.length ? `<div class="list">${state.calendars.map((c) => `<div class="list-item">
+        <span class="dot" style="background:${esc(c.color)};${c.hidden ? 'opacity:.35' : ''}"></span>
+        <div class="grow"><div class="t" style="${c.hidden ? 'color:var(--text-3)' : ''}">${esc(c.name)}</div>
+          <div class="s">${nf0.format(c.count || 0)} händelser · ${c.url ? 'Webbadress · uppdateras automatiskt' : 'Fil'} · senast ${esc(when(c.updated))}${c.error ? ` · <span class="badge bad" title="${esc(c.error)}">${icon('alert')} ${esc(c.error)}</span>` : ''}</div></div>
+        <button class="icon-btn" data-act="cal-toggle" data-id="${c.id}" title="${c.hidden ? 'Visa' : 'Dölj'}" aria-label="${c.hidden ? 'Visa' : 'Dölj'} ${esc(c.name)}">${icon('eye')}</button>
+        ${c.url ? `<button class="icon-btn" data-act="cal-refresh" data-id="${c.id}" title="Uppdatera nu" aria-label="Uppdatera ${esc(c.name)}">${icon('reset')}</button>` : `<button class="icon-btn" data-act="cal-replace" data-id="${c.id}" title="Ersätt med ny fil" aria-label="Ersätt ${esc(c.name)}">${icon('upload')}</button>`}
+        <button class="icon-btn" data-act="cal-edit" data-id="${c.id}" title="Redigera" aria-label="Redigera ${esc(c.name)}">${icon('edit')}</button>
+      </div>`).join('')}</div>`
+      : `<div class="empty" style="padding:14px">Importera ditt schema från skolan (TimeEdit, Schoolsoft m.fl.), Google Kalender eller Outlook – så visas allt här, i veckoschemat och på översikten.</div>`;
+    return `<div class="page-head"><div><h1>Kalender & schema</h1><p>Deadlines, lektioner och importerade kalendrar. Klicka på en dag för att se allt och lägga till uppgifter.</p></div>
+      <div class="page-actions"><button class="btn primary" data-act="import-cal">${icon('download')} Importera kalender</button></div></div>
       <section class="card" style="margin-bottom:18px">
         <div class="card-head"><h2 style="text-transform:capitalize">${esc(monthName)}</h2>
           <div class="row"><button class="icon-btn" data-act="cal-prev" aria-label="Föregående månad">${icon('chevL')}</button><button class="btn sm" data-act="cal-today">Idag</button><button class="icon-btn" data-act="cal-next" aria-label="Nästa månad">${icon('chevR')}</button></div></div>
         <div class="cal-head">${DAYS_SHORT.map((d) => `<div>${d}</div>`).join('')}</div>
         <div class="cal-grid">${cells}</div>
       </section>
+      <section class="card" style="margin-bottom:18px">
+        <div class="card-head"><h2>Importerade kalendrar</h2><button class="btn sm" data-act="import-cal">${icon('plus')} Lägg till</button></div>
+        ${calList}
+      </section>
       <section class="card">
-        <div class="card-head"><h2>Veckoschema</h2><button class="btn primary sm" data-act="new-slot">${icon('plus')} Nytt pass</button></div>
+        <div class="card-head"><h2>Vecka ${isoWeek(ws)} <span class="muted small" style="font-weight:500">${esc(fmtShort(ws))} – ${esc(fmtShort(addDays(ws, 6)))}</span></h2>
+          <div class="row"><button class="icon-btn" data-act="wk-prev" aria-label="Föregående vecka">${icon('chevL')}</button><button class="btn sm" data-act="wk-today">Denna vecka</button><button class="icon-btn" data-act="wk-next" aria-label="Nästa vecka">${icon('chevR')}</button><button class="btn primary sm" data-act="new-slot">${icon('plus')} Nytt pass</button></div></div>
         <div class="week-grid">${DAYS.map((d, i) => {
           const date = addDays(ws, i);
-          const sl = slotsFor(date);
           return `<div class="week-col ${date === t ? 'today' : ''}"><h4>${d} <span class="muted">${parseISO(date).getDate()}/${parseISO(date).getMonth() + 1}</span></h4>
-            ${sl.map((x) => `<div class="slot" style="--c:${esc(courseColor(x.courseId))}" data-act="edit-slot" data-id="${x.id}"><b>${esc(x.title)}</b>${esc(x.start)}–${esc(x.end)}${x.room ? '<br><span class="muted">' + esc(x.room) + '</span>' : ''}</div>`).join('')}
-            <button class="btn ghost sm" data-act="new-slot" data-day="${i}" style="margin-top:auto">${icon('plus')}</button></div>`;
+            ${agendaFor(date, vis).map((x) => `<div class="slot" style="--c:${esc(x.color)}" ${x.act}><b>${esc(x.title)}</b>${esc(x.time)}${x.sub ? '<br><span class="muted">' + esc(x.sub) + '</span>' : ''}</div>`).join('')}
+            <button class="btn ghost sm" data-act="new-slot" data-day="${i}" style="margin-top:auto" aria-label="Nytt pass ${d}">${icon('plus')}</button></div>`;
         }).join('')}</div>
-        <p class="muted small" style="margin-top:10px">Visar innevarande vecka (v.${isoWeek(t)}). Pass utan datumgräns upprepas varje vecka.</p>
+        <p class="muted small" style="margin-top:10px">Egna schemapass upprepas varje vecka (inom eventuella från/till-datum). Importerade händelser visas med kalenderns färg.</p>
       </section>`;
   }
 
@@ -1608,6 +1968,24 @@
         localStorage.removeItem(KEY); state = defaultState(); save(); applyTheme(); renderView(); updateNav(); onboarding();
       },
       'notify-perm': () => requestNotify(),
+      'save-proxy': () => {
+        const v = $('#cal-proxy').value.trim();
+        if (v && !/^https:\/\/[^\s]+$/i.test(v) && !/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?(\/|$)/i.test(v)) { toast('Adressen måste börja med https://'); return; }
+        commit((st) => { st.settings.calProxy = v.replace(/\/+$/, ''); st.calendars.forEach((c) => { c.errorAt = 0; }); });
+        toast(v ? 'Kalenderproxy sparad' : 'Kalenderproxy borttagen');
+        autoRefreshCalendars();
+      },
+      'test-proxy': async () => {
+        const v = $('#cal-proxy').value.trim().replace(/\/+$/, ''); const out = $('#proxy-status');
+        if (!v) { out.textContent = 'Ange en adress först.'; return; }
+        out.textContent = 'Testar …';
+        try {
+          const t = await fetchText(proxyUrl(v, PUBLIC_TEST_ICS));
+          out.textContent = /BEGIN:VCALENDAR/i.test(t.slice(0, 5000)) ? '✓ Proxyn fungerar' : '✗ Proxyn svarade, men inte med en kalender';
+        } catch (e) {
+          out.textContent = '✗ ' + (e.kind === 'http' ? (e.status === 403 ? `Proxyn nekar ${location.origin} – lägg till den i ALLOWED_ORIGINS` : `Proxyn svarade med felkod ${e.status}`) : 'Kunde inte nå proxyn');
+        }
+      },
       'save-profile': () => {
         const f = $('#profile-form'); const g = (n) => f.elements[n].value.trim();
         const start = g('start'), end = g('end');
@@ -1668,6 +2046,13 @@
           <hr style="border:0;border-top:1px solid var(--border);margin:18px 0">
           <button class="btn danger" data-act="reset-all">${icon('trash')} Radera all data</button>
         </section>
+        <section class="card"><div class="card-head"><h2>Kalenderimport</h2><span class="badge ${s.calProxy ? 'good' : ''}">${s.calProxy ? 'Proxy aktiv' : 'Ingen proxy'}</span></div>
+          <p class="muted" style="margin-bottom:12px">De flesta kalendertjänster (t.ex. Google och Outlook) låter inte webbläsare hämta en kalender direkt från en webbadress. Med en egen, gratis kalenderproxy på Cloudflare fungerar import och automatisk uppdatering från alla adresser. Proxyn är din egen, så ingen annan ser dina kalenderlänkar.</p>
+          <label class="field" for="cal-proxy"><span>Adress till din kalenderproxy</span>
+            <input class="input" id="cal-proxy" type="url" placeholder="https://plugg-kalender.ditt-namn.workers.dev" value="${esc(s.calProxy)}" autocomplete="off">
+            <span class="hint">Lämna tomt för att bara hämta direkt. <a href="https://github.com/robintranberg/plugg-fastighetsforvaltning#kalenderproxy" target="_blank" rel="noopener noreferrer">Så sätter du upp proxyn (ca 5 min) →</a></span></label>
+          <div class="row" style="margin-top:12px"><button class="btn primary" data-act="save-proxy">Spara</button><button class="btn" data-act="test-proxy">Testa proxyn</button><span class="muted small" id="proxy-status"></span></div>
+        </section>
         <section class="card"><div class="card-head"><h2>Kortkommandon</h2></div>
           <div class="kbd-list">
             <span><kbd>Ctrl</kbd> + <kbd>K</kbd> / <kbd>/</kbd></span><span>Sök & kommandon</span>
@@ -1723,6 +2108,7 @@
       { kind: 'Åtgärd', label: 'Ny anteckning', icon: 'plus', run: () => newNote() },
       { kind: 'Åtgärd', label: 'Nytt flashcard', icon: 'plus', run: () => editCard(null) },
       { kind: 'Åtgärd', label: 'Logga studietid', icon: 'clock', run: () => logSessionModal() },
+      { kind: 'Åtgärd', label: 'Importera kalender (.ics / webbadress)', icon: 'calendar', run: () => importCalendarModal(null) },
       { kind: 'Åtgärd', label: state.timer.running ? 'Pausa fokustimer' : 'Starta fokustimer', icon: 'timer', run: () => (state.timer.running ? timerPause() : timerStart()) },
       { kind: 'Åtgärd', label: 'Exportera backup', icon: 'download', run: () => exportData() },
       { kind: 'Åtgärd', label: 'Byt tema (system → ljust → mörkt)', icon: 'moon', run: () => commit((s) => { s.settings.theme = { auto: 'light', light: 'dark', dark: 'auto' }[s.settings.theme] || 'auto'; applyTheme(); }) },
@@ -1732,6 +2118,8 @@
       ...state.courses.map((c) => ({ kind: 'Kurs', label: c.name, icon: 'book', run: () => editCourse(c) })),
       ...state.tasks.map((t) => ({ kind: t.status === 'done' ? 'Uppgift (klar)' : 'Uppgift', label: t.title, icon: 'check', run: () => editTask(t) })),
       ...state.notes.map((n) => ({ kind: 'Anteckning', label: n.title || 'Namnlös', extra: n.body, icon: 'note', run: () => { activeNoteId = n.id; notePreview = false; go('anteckningar'); } })),
+      ...visibleEvents().filter((e) => e.ed >= today() && e.sd <= addDays(today(), 60)).sort((a, b) => (a.sd + a.st).localeCompare(b.sd + b.st)).slice(0, 300)
+        .map((e) => ({ kind: 'Händelse', label: `${fmtShort(e.sd)}${e.allDay ? '' : ' ' + e.st} · ${e.title}`, extra: e.loc, icon: 'calendar', run: () => showEvent(e) })),
       ...D.glossary.map((g) => ({ kind: 'Begrepp', label: g.term, extra: g.def, icon: 'bookOpen', run: () => { glossQ = g.term; glossCat = ''; go('ordlista'); } })),
     ];
     const m = openModal({ body: `<input class="input" id="pal-q" placeholder="Sök kurser, uppgifter, anteckningar, begrepp eller kommandon …" autocomplete="off" autofocus><div class="palette-results" id="pal-r" role="listbox"></div><div class="palette-foot"><span><kbd>↑</kbd> <kbd>↓</kbd> navigera</span><span><kbd>Enter</kbd> välj</span><span><kbd>Esc</kbd> stäng</span></div>`, cls: 'palette' });
@@ -1825,6 +2213,10 @@
     window.addEventListener('hashchange', route);
     route();
     if (!state.settings.onboarded) onboarding();
+    // kalendrar från webbadress: uppdatera vid start, var 30:e minut och när nätet kommer tillbaka
+    setTimeout(autoRefreshCalendars, 1500);
+    setInterval(autoRefreshCalendars, 30 * 60000);
+    window.addEventListener('online', autoRefreshCalendars);
     if (!storageOK) toast('Lagring är blockerad – data sparas inte mellan besök.');
     if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) {
       navigator.serviceWorker.register('sw.js').catch(() => { /* offline-läge är valfritt */ });

@@ -32,7 +32,7 @@ Allt fungerar direkt från filen. Offline-cache och installation som app kräver
 | **Översikt** | Hälsning, hur långt du kommit i utbildningen (tid, vecka, YH-poäng), studietid idag och denna vecka, kommande deadlines, dagens schema, diagram över de senaste 14 dagarna, snabbanteckning och dagens begrepp |
 | **Kurser** | Kurser med YH-poäng, datum, status, betyg (IG/G/VG), färg och länk till lärplattformen. Visar framsteg per kurs och kan lägga in vanliga kursförslag |
 | **Uppgifter** | Lista grupperad efter försenade, idag, veckan och senare, eller kanban-tavla med dra och släpp. Filter per kurs och export av deadlines till din kalender (`.ics`) |
-| **Kalender & schema** | Månadskalender med deadlines, kursstarter och veckonummer. Återkommande veckoschema för lektioner |
+| **Kalender & schema** | Månadskalender med deadlines, kursstarter och veckonummer. Veckoschema som går att bläddra i. **Import av kalendrar** (`.ics`) från fil eller webbadress, t.ex. TimeEdit, Schoolsoft, Google Kalender eller Outlook. Kalendrar från en webbadress uppdateras automatiskt |
 | **Fokus & studietid** | Pomodoro-timer som loggar tiden per kurs, med notiser och ljud. Statistik per dag, vecka och kurs, sviter och veckomål |
 | **Anteckningar** | Markdown-anteckningar per kurs med förhandsgranskning, sökning, fästa anteckningar och export till `.md` |
 | **Flashcards** | Repetition med Leitner-systemet (lådor 1–5). Kortkommandon 1/2/3 och mellanslag. Ordlistan kan importeras som kortlekar |
@@ -45,6 +45,33 @@ Allt fungerar direkt från filen. Offline-cache och installation som app kräver
 **Kortkommandon:** `Ctrl+K` eller `/` söker och kör kommandon · `N` skapar en ny uppgift · `Alt+1–9` byter vy · `Mellanslag` startar eller pausar timern (i Fokus) och vänder kort (i Flashcards) · `Esc` stänger en dialog.
 
 ---
+
+## Importera kalendrar
+
+Gå till **Kalender & schema → Importera kalender**.
+
+- **Från fil:** exportera schemat som `.ics` från ditt schemasystem och välj filen, eller dra och släpp den.
+- **Från webbadress:** klistra in kalenderns iCal-länk (`https://…` eller `webcal://…`). Var du hittar den:
+  - **TimeEdit:** gör en schemasökning och välj *Prenumerera*. Kopiera länken.
+  - **Google Kalender:** *Inställningar → [kalendern] → Hemlig adress i iCal-format*.
+  - **Outlook:** *Inställningar → Kalender → Delade kalendrar → Publicera en kalender*. Kopiera ICS-länken.
+
+Kalendrar från en webbadress uppdateras automatiskt när sidan öppnas, sedan var sjätte timme. Du kan också uppdatera med knappen ↻. Händelserna syns i månadskalendern, veckoschemat, på översikten (*Dagens schema*) och i sökningen. Från en händelse kan du skapa en uppgift med ett klick.
+
+Läsaren klarar tidszoner (även Outlooks Windows-namn), sommartid, heldagar och flerdagarshändelser. Den hanterar också återkommande händelser (dagligen, veckovis, månadsvis och årligen), undantag, flyttade tillfällen och inställda händelser. Händelser från ett år bakåt till två år framåt sparas.
+
+### Kalenderproxy
+
+De flesta kalendertjänster, till exempel Google och Outlook, tillåter av säkerhetsskäl inte att en webbsida hämtar en kalender direkt (CORS). Då behövs en liten proxy som hämtar kalendern åt sidan. Publika proxyer är opålitliga och skulle se dina privata kalenderlänkar. Därför följer ett eget proxyskript med som du kör gratis på Cloudflare. Det tar ungefär fem minuter och görs en gång.
+
+1. Skapa ett gratis konto på [dash.cloudflare.com](https://dash.cloudflare.com).
+2. Gå till **Workers & Pages → Create → Create Worker**. Ge den ett namn, t.ex. `plugg-kalender`, och klicka **Deploy**.
+3. Klicka **Edit code**. Ersätt all kod med innehållet i [`proxy/cloudflare-worker.js`](proxy/cloudflare-worker.js).
+4. Ändra `ALLOWED_ORIGINS` högst upp till adressen där din Plugg-sida ligger, t.ex. `https://ditt-namn.github.io`. Klicka **Deploy**.
+5. Kopiera workerns adress, t.ex. `https://plugg-kalender.ditt-namn.workers.dev`.
+6. Klistra in adressen i Plugg under **Inställningar → Kalenderimport**. Klicka **Spara** och sedan **Testa proxyn**.
+
+Proxyn svarar bara de sidor du angett, släpper bara igenom riktiga kalenderfiler (så den kan inte användas som allmän proxy) och sparar eller loggar ingenting. Gratisnivån hos Cloudflare räcker gott (100 000 anrop per dag).
 
 ## Anpassa för en annan utbildning
 
@@ -63,7 +90,9 @@ Byt ut innehållet där så passar dashboarden vilken utbildning som helst. Logi
 index.html            Startsida
 css/style.css         All styling (ljust/mörkt läge via prefers-color-scheme)
 js/data.js            Ordlista, länkar, lagar, kursförslag
+js/ical.js            Kalenderläsare för .ics (RFC 5545)
 js/app.js             Applikationen
+proxy/                Valfri kalenderproxy för Cloudflare Workers
 sw.js                 Service worker (offline)
 manifest.webmanifest  PWA-manifest
 icons/                Appikoner

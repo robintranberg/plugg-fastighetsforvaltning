@@ -552,13 +552,14 @@
       sub: [s.room, courseName(s.courseId)].filter(Boolean).join(' · '),
       color: courseColor(s.courseId), act: `data-act="edit-slot" data-id="${s.id}"`,
     }));
+    const manyCals = state.calendars.filter((c) => !c.hidden).length > 1;
     eventsOn(iso, list).forEach((e) => {
       const cal = calById(e.cal) || {};
       const startsBefore = e.sd < iso, endsAfter = e.ed > iso;
       items.push({
         t: e.allDay ? '' : startsBefore ? '00:00' : e.st,
         time: e.allDay ? 'Heldag' : (!startsBefore && !endsAfter && e.st === e.et) ? e.st : `${startsBefore ? '…' : e.st}–${endsAfter ? '…' : e.et}`,
-        title: e.title, sub: [e.loc, cal.name].filter(Boolean).join(' · '),
+        title: e.title, sub: [e.loc, manyCals ? cal.name : ''].filter(Boolean).join(' · '),
         color: cal.color || 'var(--accent)', act: `data-act="show-event" data-id="${e.id}"`,
       });
     });
@@ -723,7 +724,7 @@
       try { parsed = parseCalendarText(text); } catch (e) { parsed = null; okBtn.disabled = true; show('err', esc(calError(e).long)); return; }
       fetchedUrl = url || '';
       const n = parsed.events.length;
-      if (!nameIn.value.trim()) nameIn.value = parsed.name || srcName || 'Importerad kalender';
+      if (!nameIn.value.trim()) nameIn.value = prettyCalName(parsed.name) || srcName || 'Importerad kalender';
       const upcoming = parsed.events.filter((e) => e.end >= new Date()).slice(0, 3);
       if (n) {
         const a = parsed.events[0].start, z = parsed.events[n - 1].start;
@@ -785,6 +786,13 @@
         toast(`${parsed.events.length} händelser ${live ? 'uppdaterade i' : 'importerade till'} ”${name}”`);
       }
     });
+  }
+
+  /** Snyggare standardnamn, t.ex. "TimeEdit-FFO26D-20261101" → "Schema FFO26D". */
+  function prettyCalName(n) {
+    const name = String(n || '').trim();
+    const te = /^TimeEdit[-_ ]+(.+?)(?:[-_ ]+\d{8})?$/i.exec(name);
+    return te ? `Schema ${te[1].replace(/[-_]+/g, ' ').trim()}` : name;
   }
 
   function editCalendar(cal) {

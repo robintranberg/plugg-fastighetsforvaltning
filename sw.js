@@ -1,6 +1,6 @@
 /* Service worker: gör Plugg installerbar och användbar offline.
    Höj VERSION när filerna ändras så att nya versioner laddas. */
-const VERSION = 'plugg-v2';
+const VERSION = 'plugg-v3';
 const ASSETS = [
   './',
   './index.html',
